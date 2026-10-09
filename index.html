@@ -18,7 +18,8 @@
     --line:#DCE0E1;
     --danger:#B24B3E;
     --code-k-bg:#F3D2CC; --code-k-text:#8A2E22;
-    --code-a-bg:#54585B; --code-a-text:#FFFFFF;
+    --code-tz-bg:#D9EAD3; --code-tz-text:#2F5A2A;
+    --code-at-bg:#E3D9F0; --code-at-text:#4A3578;
     --code-u-bg:#CFE3F2; --code-u-text:#1B4A66;
     --code-ho-bg:#FCEFAE; --code-ho-text:#7A5B00;
     --code-c-bg:#E4EEEE; --code-c-text:#2B2E30;
@@ -82,7 +83,18 @@
     display:flex; align-items:center; background:#FAFBFB;
   }
   .cell-view.code-k{ background:var(--code-k-bg); color:var(--code-k-text); }
-  .cell-view.code-a{ background:var(--code-a-bg); color:var(--code-a-text); }
+  .cell-view.code-tz, .code-seg.code-tz{ background:var(--code-tz-bg); color:var(--code-tz-text); }
+  .cell-view.code-at, .code-seg.code-at{ background:var(--code-at-bg); color:var(--code-at-text); }
+  .code-seg.code-k{ background:var(--code-k-bg); color:var(--code-k-text); }
+  .code-seg.code-u{ background:var(--code-u-bg); color:var(--code-u-text); }
+  .code-seg.code-ho{ background:var(--code-ho-bg); color:var(--code-ho-text); }
+  .code-seg.code-c{ background:var(--code-c-bg); color:var(--code-c-text); }
+  .cell-view.code-multi{ padding:0; gap:3px; background:transparent; overflow:hidden; }
+  .cell-view.code-multi:hover{ background:transparent; }
+  .code-seg{
+    flex:1; align-self:stretch; display:flex; align-items:center; justify-content:center;
+    font-weight:600; font-size:13px; border-radius:6px;
+  }
   .cell-view.code-u{ background:var(--code-u-bg); color:var(--code-u-text); }
   .cell-view.code-ho{ background:var(--code-ho-bg); color:var(--code-ho-text); }
   .cell-view.code-c{ background:var(--code-c-bg); color:var(--code-c-text); }
@@ -121,6 +133,8 @@
     font-size:11px; font-weight:600; padding:4px 6px; border-radius:6px; cursor:pointer;
   }
   .time-edit .chip-row button:hover{ background:var(--turq); }
+  .time-edit .chip-row button.selected{ background:var(--turq-deep); color:#fff; }
+  .time-edit .chip-row button.ok{ background:var(--ink); color:#fff; }
   .time-edit .time-inputs{ display:flex; align-items:center; gap:4px; justify-content:center; }
   .time-edit .time-inputs input[type=time]{
     width:auto; flex:1; min-width:0; padding:6px 4px; font-size:12px;
@@ -141,7 +155,7 @@
   <header class="top">
     <div>
       <h1>Dienstplan Köln</h1>
-      <p>Rotonda Business Club · Empfang, Buchungen &amp; Notizen</p>
+      <p>Rotonda Business Club</p>
     </div>
     <div class="week-nav">
       <button id="prevWeek" aria-label="Vorherige Woche">‹</button>
@@ -155,8 +169,10 @@
     <span><b>U</b> = Urlaub</span>
     <span><b>K</b> = Krank</span>
     <span><b>HO</b> = Home-Office</span>
-    <span><b>A</b> = Abwesend</span>
+    <span><b>TZ</b> = Teilzeit (arbeitsfrei)</span>
     <span><b>C</b> = Club</span>
+    <span><b>AT</b> = Auswärtstermin</span>
+    <span>Mehrere Kürzel pro Tag möglich, z. B. C + AT</span>
   </div>
 
   <div class="board">
@@ -175,9 +191,17 @@ const SUPABASE_URL = 'https://ddikerkooxgpwohmruua.supabase.co';
 const SUPABASE_ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRkaWtlcmtvb3hncHdvaG1ydXVhIiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTAzMzQzMzUsImV4cCI6MjEwNTkxMDMzNX0.49yPMap6uhM9AR57XXVczeQ_nF-ol-MoqwxhisxlEAY';
 const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
-const EMPLOYEES = ["Jeanette","Alexandra","Stefan","Janina","Sophia","Sabine","Natalie","Tina"];
+const EMPLOYEES = ["Jeanette","Alexandra","Stefan","Janina","Sophia","Sabine","Natalie","Tina","Roswitha","Yvonne","Katja","Katrin"];
 const DOW = ["Montag","Dienstag","Mittwoch","Donnerstag","Freitag"];
-const CODES = ["U","K","HO","A","C"];
+const CODES = ["U","K","HO","TZ","C","AT"];
+
+// Mehrere Kürzel werden als "C + AT" gespeichert. Gibt die Kürzel-Liste zurück,
+// oder null, wenn der Wert kein (reiner) Kürzel-Wert ist (z. B. eine Uhrzeit).
+function parseCodes(value){
+  const parts = (value || '').split('+').map(p => p.trim().toUpperCase()).filter(Boolean);
+  if(!parts.length) return null;
+  return parts.every(p => CODES.includes(p)) ? parts : null;
+}
 
 let currentMonday = getMonday(new Date());
 let weekData = emptyWeek();
@@ -237,6 +261,17 @@ function getNode(obj, path){
   return node;
 }
 
+// Altdaten: das frühere Kürzel "A" (Abwesend) heißt jetzt "TZ" (Teilzeit).
+function migrateLegacyCodes(week){
+  const svc = (week && week.service) || {};
+  Object.keys(svc).forEach(name => {
+    const days = svc[name];
+    Object.keys(days).forEach(i => {
+      if((days[i] || '').trim().toUpperCase() === 'A') days[i] = 'TZ';
+    });
+  });
+}
+
 async function loadWeek(){
   const weekKey = isoWeekKey(currentMonday);
   document.getElementById('weekLabel').textContent = weekLabelText(currentMonday);
@@ -249,6 +284,7 @@ async function loadWeek(){
       .maybeSingle();
     if(error) throw error;
     weekData = (data && data.data) ? data.data : emptyWeek();
+    migrateLegacyCodes(weekData);
     setStatus('');
   }catch(err){
     console.error(err);
@@ -292,7 +328,8 @@ function dayHeaderRow(grid){
 function codeClass(value){
   const v = (value || '').trim().toUpperCase();
   if(v === 'K') return 'code-k';
-  if(v === 'A') return 'code-a';
+  if(v === 'TZ') return 'code-tz';
+  if(v === 'AT') return 'code-at';
   if(v === 'U') return 'code-u';
   if(v === 'HO') return 'code-ho';
   if(v === 'C') return 'code-c';
@@ -326,10 +363,14 @@ function renderCellView(cell, path, dayIndex, options){
   const dataObj = getNode(weekData, path);
   const value = dataObj[dayIndex] || '';
   let viewCls = 'cell-view';
+  let multiCodes = null;
   if(options.isCode){
-    const upper = (value||'').trim().toUpperCase();
-    if(CODES.includes(upper)){
-      viewCls += ' ' + codeClass(value);
+    const codes = parseCodes(value);
+    if(codes && codes.length === 1){
+      viewCls += ' ' + codeClass(codes[0]);
+    } else if(codes){
+      viewCls += ' code-multi';
+      multiCodes = codes;
     } else if(value){
       // Eine eingetragene Uhrzeit (kein Kürzel) — türkis hervorheben.
       viewCls += ' filled-time';
@@ -342,7 +383,15 @@ function renderCellView(cell, path, dayIndex, options){
     viewCls += ' empty';
   }
   const view = el('div', viewCls);
-  view.textContent = value || '+';
+  if(multiCodes){
+    multiCodes.forEach(c => {
+      const seg = el('span', 'code-seg ' + codeClass(c));
+      seg.textContent = c;
+      view.appendChild(seg);
+    });
+  } else {
+    view.textContent = value || '+';
+  }
   view.addEventListener('click', () => startEdit(cell, path, dayIndex, options));
   cell.appendChild(view);
 }
@@ -374,17 +423,34 @@ function startEditTime(cell, path, dayIndex, options, showCodeChips){
 
   const wrap = el('div','time-edit');
 
+  // Mehrfachauswahl: Kürzel lassen sich an-/abwählen, "OK" (oder Klick daneben) übernimmt.
+  const selected = new Set(showCodeChips ? (parseCodes(rawValue) || []) : []);
+  const chipButtons = {};
+  function refreshChips(){
+    Object.keys(chipButtons).forEach(c => chipButtons[c].classList.toggle('selected', selected.has(c)));
+  }
+
   if(showCodeChips){
     const chipRow = el('div','chip-row');
     CODES.forEach(code => {
       const btn = el('button');
+      btn.type = 'button';
       btn.textContent = code;
       btn.addEventListener('mousedown', (e) => {
         e.preventDefault();
-        commitCode(code);
+        if(selected.has(code)){ selected.delete(code); } else { selected.add(code); }
+        // Kürzel und Uhrzeit schließen sich aus.
+        startInput.value = ''; endInput.value = '';
+        refreshChips();
       });
+      chipButtons[code] = btn;
       chipRow.appendChild(btn);
     });
+    const okBtn = el('button', 'ok');
+    okBtn.type = 'button';
+    okBtn.textContent = 'OK';
+    okBtn.addEventListener('mousedown', (e) => { e.preventDefault(); finalizeTime(true); });
+    chipRow.appendChild(okBtn);
     wrap.appendChild(chipRow);
   }
 
@@ -392,12 +458,16 @@ function startEditTime(cell, path, dayIndex, options, showCodeChips){
   const startInput = el('input'); startInput.type = 'time';
   const endInput = el('input'); endInput.type = 'time';
   if(timeMatch){ startInput.value = timeMatch[1]; endInput.value = timeMatch[2]; }
+  [startInput, endInput].forEach(inp => inp.addEventListener('input', () => {
+    if(inp.value && selected.size){ selected.clear(); refreshChips(); }
+  }));
   timeRow.appendChild(startInput);
   timeRow.appendChild(document.createTextNode('–'));
   timeRow.appendChild(endInput);
   wrap.appendChild(timeRow);
 
   cell.appendChild(wrap);
+  refreshChips();
   startInput.focus();
 
   let committed = false;
@@ -409,15 +479,14 @@ function startEditTime(cell, path, dayIndex, options, showCodeChips){
     saveWeek();
   }
 
-  function commitCode(code){
-    if(committed) return;
-    committed = true;
-    node[dayIndex] = code;
-    finish();
-  }
-
   function finalizeTime(force){
     if(committed) return;
+    if(selected.size){
+      committed = true;
+      node[dayIndex] = CODES.filter(c => selected.has(c)).join(' + ');
+      finish();
+      return;
+    }
     const s = startInput.value, e = endInput.value;
     if(s && e){
       committed = true;
@@ -560,7 +629,7 @@ function renderGrid(){
   editableRow(grid, 'Letzte Buchung', 'subrow-label', ['letztebuchung'], { singleTime:true });
 
   sectionHead(grid, 'Notizen');
-  editableRow(grid, 'Notiz', 'subrow-label', ['notizen'], { multiline:true, notesRow:true });
+  editableRow(grid, '', 'subrow-label', ['notizen'], { multiline:true, notesRow:true });
 }
 
 function pad2(n){ return String(n).padStart(2,'0'); }
