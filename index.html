@@ -272,41 +272,135 @@ function migrateLegacyCodes(week){
   });
 }
 
+// ---- Laden, Speichern, Aktualisieren ----
+// Gespeichert wird nur die geänderte Zelle (Datenbankfunktion set_cell). Dadurch
+// überschreiben sich parallele Eingaben nicht mehr. Die Seite holt sich außerdem
+// regelmäßig den aktuellen Stand aus der Datenbank.
+let loadFailed = false;      // true = Woche konnte nicht geladen werden -> Bearbeiten gesperrt
+let pendingSaves = 0;        // Anzahl noch nicht bestätigter Speichervorgänge
+let loadSeq = 0;             // erkennt veraltete Ladevorgänge (z. B. nach Wochenwechsel)
+let saveChain = Promise.resolve();
+
+function nowHHMM(){
+  const d = new Date();
+  return pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+}
+function errText(err){ return (err && err.message) ? err.message : String(err); }
+function sleep(ms){ return new Promise(r => setTimeout(r, ms)); }
+
+// Vergleichbare Darstellung einer Woche (ignoriert leere Objekte).
+function flatten(d){
+  const out = [];
+  Object.keys(d || {}).forEach(sec => {
+    const s = d[sec] || {};
+    Object.keys(s).forEach(k => {
+      const v = s[k];
+      if(v && typeof v === 'object'){
+        Object.keys(v).forEach(day => { if(v[day]) out.push(sec + '|' + k + '|' + day + '=' + v[day]); });
+      } else if(v){
+        out.push(sec + '||' + k + '=' + v);
+      }
+    });
+  });
+  return out.sort().join('\n');
+}
+
+async function fetchWeek(weekKey){
+  const { data, error } = await sb
+    .from('weeks')
+    .select('data')
+    .eq('week_key', weekKey)
+    .maybeSingle();
+  if(error) throw error;
+  const d = (data && data.data) ? data.data : emptyWeek();
+  migrateLegacyCodes(d);
+  return d;
+}
+
 async function loadWeek(){
   const weekKey = isoWeekKey(currentMonday);
+  const seq = ++loadSeq;
   document.getElementById('weekLabel').textContent = weekLabelText(currentMonday);
   setStatus('Lade Woche …');
   try{
-    const { data, error } = await sb
-      .from('weeks')
-      .select('data')
-      .eq('week_key', weekKey)
-      .maybeSingle();
-    if(error) throw error;
-    weekData = (data && data.data) ? data.data : emptyWeek();
-    migrateLegacyCodes(weekData);
-    setStatus('');
+    const d = await fetchWeek(weekKey);
+    if(seq !== loadSeq) return;
+    weekData = d;
+    loadFailed = false;
+    setStatus('Aktuell · ' + nowHHMM());
   }catch(err){
+    if(seq !== loadSeq) return;
     console.error(err);
     weekData = emptyWeek();
-    setStatus('Woche konnte nicht geladen werden (' + (err.message || err) + ')', true);
+    loadFailed = true;
+    setStatus('Woche konnte nicht geladen werden – Bearbeiten ist gesperrt. Neuer Versuch läuft automatisch. (' + errText(err) + ')', true);
   }
   renderGrid();
 }
 
-async function saveWeek(){
+// Holt den aktuellen Stand und zeigt ihn an – nur, wenn gerade niemand etwas bearbeitet/speichert.
+async function refreshWeek(){
+  if(activeEdit || pendingSaves > 0) return;
   const weekKey = isoWeekKey(currentMonday);
-  setStatus('Speichere …');
+  const seq = loadSeq;
   try{
-    const { error } = await sb
-      .from('weeks')
-      .upsert({ week_key: weekKey, data: weekData, updated_at: new Date().toISOString() }, { onConflict: 'week_key' });
-    if(error) throw error;
-    setStatus('Gespeichert.');
+    const d = await fetchWeek(weekKey);
+    if(seq !== loadSeq || weekKey !== isoWeekKey(currentMonday) || activeEdit || pendingSaves > 0) return;
+    const wasFailed = loadFailed;
+    loadFailed = false;
+    if(wasFailed || flatten(d) !== flatten(weekData)){
+      weekData = d;
+      renderGrid();
+    }
+    setStatus('Aktuell · ' + nowHHMM());
   }catch(err){
     console.error(err);
-    setStatus('Speichern fehlgeschlagen (' + (err.message || err) + ')', true);
+    // leise bleiben, der nächste Versuch folgt; eine vorhandene Fehlermeldung bleibt stehen
   }
+}
+
+// Speichert genau eine Zelle. Die Vorgänge laufen nacheinander, damit die Reihenfolge stimmt.
+function saveCell(path, dayIndex){
+  const weekKey = isoWeekKey(currentMonday);
+  const raw = getNode(weekData, path)[dayIndex];
+  const value = (raw === undefined || raw === null || raw === '') ? null : String(raw);
+  const args = {
+    p_week: weekKey,
+    p_section: path[0],
+    p_person: path.length > 1 ? path[1] : null,
+    p_day: String(dayIndex),
+    p_value: value
+  };
+  pendingSaves++;
+  setStatus('Speichere …');
+  saveChain = saveChain.then(() => doSave(weekKey, args));
+  return saveChain;
+}
+
+async function doSave(weekKey, args){
+  let lastErr = null;
+  for(let attempt = 0; attempt < 3; attempt++){
+    try{
+      const { data, error } = await sb.rpc('set_cell', args);
+      if(error) throw error;
+      pendingSaves--;
+      if(pendingSaves === 0){
+        setStatus('Gespeichert · ' + nowHHMM());
+        // Antwort enthält den kompletten aktuellen Stand der Woche (inkl. Eingaben anderer)
+        if(data && weekKey === isoWeekKey(currentMonday) && !activeEdit){
+          migrateLegacyCodes(data);
+          if(flatten(data) !== flatten(weekData)){ weekData = data; renderGrid(); }
+        }
+      }
+      return;
+    }catch(err){
+      lastErr = err;
+      console.error(err);
+      await sleep(800 * (attempt + 1));
+    }
+  }
+  pendingSaves--;
+  setStatus('NICHT gespeichert – bitte Seite neu laden und den Eintrag wiederholen. (' + errText(lastErr) + ')', true);
 }
 
 function el(tag, cls){
@@ -397,6 +491,10 @@ function renderCellView(cell, path, dayIndex, options){
 }
 
 function startEdit(cell, path, dayIndex, options){
+  if(loadFailed){
+    setStatus('Bearbeiten gesperrt: Die Woche konnte nicht geladen werden. Bitte Seite neu laden.', true);
+    return;
+  }
   if(activeEdit && activeEdit.cell !== cell){
     activeEdit.forceCommit();
   }
@@ -476,7 +574,7 @@ function startEditTime(cell, path, dayIndex, options, showCodeChips){
   function finish(){
     if(activeEdit && activeEdit.cell === cell){ activeEdit = null; }
     renderCellView(cell, path, dayIndex, options);
-    saveWeek();
+    saveCell(path, dayIndex);
   }
 
   function finalizeTime(force){
@@ -545,7 +643,7 @@ function startEditSingleTime(cell, path, dayIndex, options){
   function finish(){
     if(activeEdit && activeEdit.cell === cell){ activeEdit = null; }
     renderCellView(cell, path, dayIndex, options);
-    saveWeek();
+    saveCell(path, dayIndex);
   }
 
   function finalize(){
@@ -595,7 +693,7 @@ function startEditText(cell, path, dayIndex, options){
     const node = getNode(weekData, path);
     if(val){ node[dayIndex] = val; } else { delete node[dayIndex]; }
     renderCellView(cell, path, dayIndex, options);
-    saveWeek();
+    saveCell(path, dayIndex);
   }
 
   activeEdit = { cell, forceCommit: commit };
@@ -684,15 +782,20 @@ function exportToExcel(){
 
 document.getElementById('exportBtn').addEventListener('click', exportToExcel);
 document.getElementById('prevWeek').addEventListener('click', () => {
+  if(activeEdit) activeEdit.forceCommit();
   currentMonday.setDate(currentMonday.getDate() - 7);
   loadWeek();
 });
 document.getElementById('nextWeek').addEventListener('click', () => {
+  if(activeEdit) activeEdit.forceCommit();
   currentMonday.setDate(currentMonday.getDate() + 7);
   loadWeek();
 });
 
 loadWeek();
+setInterval(refreshWeek, 30000);
+document.addEventListener('visibilitychange', () => { if(document.visibilityState === 'visible') refreshWeek(); });
+window.addEventListener('focus', refreshWeek);
 </script>
 </body>
 </html>
